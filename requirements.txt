@@ -1,0 +1,5 @@
+# 运行时依赖（Python 3.10+）。未锁定补丁版本；如需完全复现，请自行 pip freeze。
+playwright>=1.45
+av>=12
+sherpa-onnx>=1.10
+numpy>=1.24

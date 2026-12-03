@@ -222,8 +222,8 @@ window.__ModuleLoader__.load({
             if (typeof id === 'string' && id.length > 0) return id;
           }
         }
-        const ids = Object.keys(snapshot.byId || {});
-        return ids.length > 0 ? ids[ids.length - 1] : undefined;
+        // 不再从 byId 任取一个 key：历史会话顺序不可靠，会把命令发进别的会话。
+        return undefined;
       } catch {
         return undefined;
       }
@@ -269,9 +269,19 @@ window.__ModuleLoader__.load({
     }
 
     /** 应用内浮动弹窗：右下角浮出，12 秒后自动消失，可手动关闭。 */
+    let activePopup = null;
+
+    function dismissPopup() {
+      if (!activePopup) return;
+      if (activePopup.timer) clearTimeout(activePopup.timer);
+      if (activePopup.parentNode) activePopup.parentNode.removeChild(activePopup);
+      activePopup = null;
+    }
+
     function showPopup(title, body, ok) {
       try {
         if (typeof document === 'undefined' || !document || !document.body) return;
+        dismissPopup();
         const card = document.createElement('div');
         card.style.cssText = [
           'position:fixed', 'right:24px', 'bottom:24px', 'z-index:2147483000',
@@ -305,13 +315,30 @@ window.__ModuleLoader__.load({
         const dismiss = () => {
           if (card.timer) clearTimeout(card.timer);
           if (card.parentNode) card.parentNode.removeChild(card);
+          if (activePopup === card) activePopup = null;
         };
         closeBtn.addEventListener('click', dismiss);
         card.timer = setTimeout(dismiss, 12000);
         document.body.appendChild(card);
+        activePopup = card;
       } catch {
         // 无法弹出时静默跳过（面板状态行仍会显示结果）
       }
+    }
+
+    // 宿主私有 API 只在这两个函数里出现，方便在版本升级时集中适配。
+    function commandBus(ctx) {
+      try {
+        const commands = ctx.remote && ctx.remote.commands;
+        return commands && typeof commands.execute === 'function' ? commands : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+
+    function workspaceApi(ctx) {
+      const workspace = service(ctx, 'uiWorkspace');
+      return workspace && typeof workspace.startSession === 'function' ? workspace : undefined;
     }
 
     return {
@@ -324,14 +351,9 @@ window.__ModuleLoader__.load({
 
         const run = async (url) => {
           const sessionId = latestSessionId(ctx);
-          let commands;
-          try {
-            commands = ctx.remote && ctx.remote.commands ? ctx.remote.commands : undefined;
-          } catch {
-            commands = undefined;
-          }
+          const commands = commandBus(ctx);
           let failure;
-          if (sessionId !== undefined && commands !== undefined && typeof commands.execute === 'function') {
+          if (sessionId !== undefined && commands !== undefined) {
             try {
               const response = await commands.execute(sessionId, '/douyin ' + url, []);
               const outcome = unwrap(response);
@@ -341,8 +363,8 @@ window.__ModuleLoader__.load({
               failure = error && error.message ? String(error.message) : t('missingCommand');
             }
           }
-          const workspace = service(ctx, 'uiWorkspace');
-          if (workspace !== undefined && typeof workspace.startSession === 'function') {
+          const workspace = workspaceApi(ctx);
+          if (workspace !== undefined) {
             workspace.startSession(undefined, {
               prompt: '请用 douyin_kb 工具（action=ingest）把这条抖音视频导入我的 Obsidian 知识库：\n' + url,
               whenDraftExists: 'append',
@@ -354,13 +376,8 @@ window.__ModuleLoader__.load({
 
         const stop = async () => {
           const sessionId = latestSessionId(ctx);
-          let commands;
-          try {
-            commands = ctx.remote && ctx.remote.commands ? ctx.remote.commands : undefined;
-          } catch {
-            commands = undefined;
-          }
-          if (sessionId !== undefined && commands !== undefined && typeof commands.execute === 'function') {
+          const commands = commandBus(ctx);
+          if (sessionId !== undefined && commands !== undefined) {
             try {
               return describe(await commands.execute(sessionId, '/douyin-stop', []), t);
             } catch (error) {
