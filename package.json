@@ -14,11 +14,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/KunWu1980/dsh-douyin-kb.git"
+    "url": "git+https://github.com/KunWu1980/dsh-douyin-ob.git"
   },
-  "homepage": "https://github.com/KunWu1980/dsh-douyin-kb#readme",
+  "homepage": "https://github.com/KunWu1980/dsh-douyin-ob#readme",
   "bugs": {
-    "url": "https://github.com/KunWu1980/dsh-douyin-kb/issues"
+    "url": "https://github.com/KunWu1980/dsh-douyin-ob/issues"
   },
   "type": "module",
   "exports": {

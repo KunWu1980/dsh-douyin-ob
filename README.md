@@ -21,7 +21,7 @@
 
 ```sh
 # 1. 从 GitHub 仓库（推荐固定到某个提交/发布版本）
-dsh plugin add github:KunWu1980/dsh-douyin-kb
+dsh plugin add github:KunWu1980/dsh-douyin-ob
 
 # 2. 从本地目录（开发时用，link 安装）
 dsh plugin add C:\path\to\douyin-kb-plugin
