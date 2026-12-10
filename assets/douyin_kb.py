@@ -166,6 +166,40 @@ def verify_models() -> None:
     _MODELS_VERIFIED = True
 
 
+def _config_flag(name: str, default: bool = True) -> bool:
+    """读取 config.json 里的布尔设置（兼容 true/false 字符串与 JSON 布尔值）。"""
+    try:
+        data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return default
+    value = data.get(name) if isinstance(data, dict) else None
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() not in ("false", "0", "no", "off")
+    return bool(value)
+
+
+def open_note(path: Path) -> None:
+    """写完笔记后在 Obsidian 里打开它（obsidian:// 协议，Obsidian 未运行时会自动拉起）。
+
+    失败只记日志，不影响主流程。
+    """
+    if os.environ.get("DOUYIN_KB_NO_OPEN") == "1" or not _config_flag("openNote", default=True):
+        return
+    try:
+        uri = "obsidian://open?path=" + urllib.parse.quote(str(path))
+        if os.name == "nt":
+            os.startfile(uri)  # type: ignore[attr-defined]
+        else:
+            import webbrowser
+
+            webbrowser.open(uri)
+        log(f"→ 已在 Obsidian 中打开：{path.name}")
+    except Exception as exc:
+        log(f"  ! 打开 Obsidian 失败（笔记已写入，不受影响）：{type(exc).__name__}: {exc}")
+
+
 def yaml_q(value: str) -> str:
     """输出合法的 YAML 双引号标量（JSON 字符串是 YAML 的子集）。"""
     return json.dumps(single_line(value), ensure_ascii=False)
@@ -305,6 +339,29 @@ def resolve_short(url: str) -> str:
         return m.group(1)
     m2 = re.search(r'"aweme_id":"(\d+)"', html) or re.search(r"itemId[\"\s:]+[\"']?(\d{10,})", html)
     return m2.group(1) if m2 else ""
+
+
+def resolve_sec_uid(url: str) -> str:
+    """把主页短链（v.douyin.com）解析成作者主页 sec_uid；已是主页链接则直接提取。"""
+    m = re.search(r"/user/([A-Za-z0-9_\-]+)", url)
+    if m:
+        return m.group(1)
+    import urllib.request
+
+    final, html = url, ""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA_MOBILE})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            final = resp.geturl()
+            html = resp.read(200_000).decode("utf-8", "ignore")
+    except Exception as exc:
+        log(f"  ! 主页短链解析失败：{type(exc).__name__}: {exc}")
+    m = re.search(r"/(?:user|share/user)/([A-Za-z0-9_\-]+)", final)
+    if m:
+        return m.group(1)
+    # iesdouyin 分享页会内嵌 sec_uid，页面里也兜底找一次。
+    m2 = re.search(r'(?<![A-Za-z0-9_])MS4wLjABAAAA[A-Za-z0-9_\-]+', html)
+    return m2.group(0) if m2 else ""
 
 
 def fmt_ts(seconds: float) -> str:
@@ -804,8 +861,462 @@ def write_note(meta: dict, transcript: list[dict], vault: Path, cover_path: Path
     return note_path, True
 
 
+# ------------------------------------------------------- search / collect
+def _pending_dir() -> Path:
+    return ROOT / "pending"
+
+
+def _match_text(meta: dict) -> str:
+    return " ".join(
+        part
+        for part in (meta.get("title"), meta.get("description"), " ".join(meta.get("tags") or []))
+        if part
+    ).lower()
+
+
+def _keyword_variants(keyword: str) -> list[str]:
+    """生成一个关键词的匹配变体，降低"措辞差一点就搜不到"的挫败感。
+
+    例："2026年珠海航展" → 原词 + "2026珠海航展"（剥离紧贴数字的年月日号）
+        + "珠海航展"（剩余文本里最长的连续汉字段）。
+    """
+    kw = (keyword or "").strip()
+    if not kw:
+        return []
+    variants = [kw]
+    no_date = re.sub(r"(?<=[0-9０-９])[年月日号]|[年月日号](?=[0-9０-９])", "", kw)
+    if no_date != kw and no_date.strip():
+        variants.append(no_date.strip())
+    runs = sorted(set(re.findall(r"[\u4e00-\u9fff]{2,}", no_date)), key=len, reverse=True)
+    if runs and runs[0] not in variants:
+        variants.append(runs[0])
+    return variants
+
+
+def _match_hit(meta: dict, keywords: list[str]) -> list[str]:
+    """返回命中的关键词（含变体，显示为 原词(变体)）；未提供关键词时视为全部命中。"""
+    if not keywords:
+        return ["任意"]
+    hay = _match_text(meta)
+    hits: list[str] = []
+    for kw in keywords:
+        if kw.lower() in hay:
+            hits.append(kw)
+            continue
+        matched = ""
+        for variant in _keyword_variants(kw)[1:]:
+            if variant.lower() in hay:
+                matched = variant
+                break
+        if matched:
+            hits.append(f"{kw}({matched})")
+    return hits
+
+
+def _save_pending(items: list[dict], source: str, keywords: list[str]) -> dict:
+    """把候选清单落盘，返回清单记录（含 token）。"""
+    pdir = _pending_dir()
+    pdir.mkdir(parents=True, exist_ok=True)
+    token = datetime.now().strftime("%Y%m%d-%H%M%S")
+    record = {
+        "token": token,
+        "created": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "source": source,
+        "keywords": keywords,
+        "items": items,
+    }
+    atomic_write_text(pdir / f"{token}.json", json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+    return record
+
+
+def _load_pending(token: str) -> dict:
+    path = _pending_dir() / f"{sanitize(token, 64)}.json"
+    if not path.exists():
+        raise SystemExit(f"没有找到候选清单 {token}。请先运行 search 生成候选。")
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except Exception as exc:
+        raise SystemExit(f"候选清单 {token} 读取失败：{type(exc).__name__}: {exc}")
+
+
+def parse_picks(picks: str, total: int) -> list[int]:
+    """把 '1,3,5-8'（或 'all'）解析成升序去重的 1-based 编号列表。"""
+    if (picks or "").strip().lower() == "all":
+        return list(range(1, total + 1))
+    picked: set[int] = set()
+    for part in (picks or "").replace("，", ",").split(","):
+        piece = part.strip()
+        if not piece:
+            continue
+        if "-" in piece:
+            lo_hi = piece.split("-", 1)
+            try:
+                lo, hi = int(lo_hi[0]), int(lo_hi[1])
+            except ValueError:
+                raise SystemExit(f"无法解析编号「{piece}」")
+            if lo > hi:
+                lo, hi = hi, lo
+            picked.update(range(lo, hi + 1))
+        else:
+            try:
+                picked.add(int(piece))
+            except ValueError:
+                raise SystemExit(f"无法解析编号「{piece}」")
+    valid = sorted(n for n in picked if 1 <= n <= total)
+    if not valid:
+        raise SystemExit("没有可用的编号。示例：1,3,5-8")
+    return valid
+
+
+def do_search(target: str, keywords: list[str], limit: int, already: list[str]) -> None:
+    """列出博主作品，按关键词筛出候选，落盘 pending 清单（不下载不转写）。"""
+    url = pick_url(target)
+    m = re.search(r"/user/([A-Za-z0-9_\-]+)", url)
+    if m:
+        sec_uid = m.group(1)
+    else:
+        log("→ 链接不是主页，先解析出作者主页")
+        sec_uid = resolve_sec_uid(url)
+        if not sec_uid:
+            raise SystemExit(
+                "没能从链接里解析出作者主页。注意：视频分享链接不支持搜索，"
+                "请粘贴博主主页链接（https://www.douyin.com/user/… 或其分享短链）。"
+            )
+    limit = max(1, min(int(limit), 200))
+    already_set = {str(a) for a in already}
+
+    with Browser() as browser:
+        log(f"→ 打开主页并滚动加载（最多 {limit} 条）")
+        posts = browser.user_posts(sec_uid, limit)
+        log(f"  拉到 {len(posts)} 条作品，开始筛选")
+        candidates: list[dict] = []
+        for post in posts:
+            vid = str(post.get("aweme_id") or "")
+            if not vid or vid in already_set:
+                continue
+            desc = str(post.get("desc") or "")
+            title = re.split(r"[#＃]", desc)[0].strip() or desc or "抖音视频"
+            preview = {
+                "video_id": vid,
+                "title": title,
+                "uploader": (post.get("author") or {}).get("nickname") or "",
+                "duration": int((post.get("video") or {}).get("duration") or 0) // 1000,
+                "published": datetime.fromtimestamp(post.get("create_time") or 0).strftime("%Y-%m-%d")
+                if post.get("create_time")
+                else "",
+                "description": desc,
+                "like_count": (post.get("statistics") or {}).get("digg_count") or 0,
+                "webpage_url": f"https://www.douyin.com/video/{vid}",
+                "matched_by": "未匹配（作为候选收录）",
+            }
+            hits = _match_hit(preview, keywords)
+            if not hits:
+                continue
+            preview["matched_by"] = "关键词：" + "、".join(hits)
+            candidates.append(preview)
+
+    log(f"✔ 命中 {len(candidates)} 条候选")
+    for idx, item in enumerate(candidates, 1):
+        log(f"  [{idx}] {item['title']}（{fmt_ts(item['duration'])}，{item['published']}，{item['matched_by']}）")
+    if not candidates:
+        print("RESULT " + json.dumps({"token": "", "found": 0, "items": []}, ensure_ascii=False), flush=True)
+        return
+    record = _save_pending(candidates, source=sec_uid, keywords=keywords)
+    log(f"✔ 候选清单已保存：{_pending_dir() / (record['token'] + '.json')}")
+    print("RESULT " + json.dumps(
+        {"token": record["token"], "found": len(candidates), "items": candidates},
+        ensure_ascii=False,
+    ), flush=True)
+
+
+def parse_retry_ids(value: str | None) -> list[str]:
+    return [item.strip() for item in re.split(r"[,\s，]+", value or "") if item.strip()]
+
+
+def do_collect(token: str, picks: str, vault: Path, keep_media: bool, deadline: float | None,
+               mode: str = "single", retry_ids: list[str] | None = None) -> None:
+    """按确认编号逐条抓取，single 逐条出笔记；collection 汇成一篇合辑。"""
+    record = _load_pending(token)
+    items = record.get("items") or []
+    if not items:
+        raise SystemExit("候选清单为空。")
+    chosen = parse_picks(picks, len(items))
+    started = time.time()
+    stopped = False
+    collected: list[dict] = []
+    failed: list[str] = []
+    retry_set = set(retry_ids or [])
+
+    with contextlib.ExitStack() as stack:
+        browser = stack.enter_context(Browser())
+        for order, idx in enumerate(chosen, 1):
+            if deadline is not None and time.time() - started > deadline:
+                stopped = True
+                log(f"  ! 到达本次调用时限，停止在第 {order} 条（已完成 {order - 1}/{len(chosen)}）")
+                break
+            item = items[idx - 1]
+            vid = str(item.get("video_id") or "")
+            log(f"[{order}/{len(chosen)}] {item.get('title') or vid}")
+            try:
+                if mode == "collection":
+                    collected.append(_collect_one_for_collection(
+                        browser, vid, vault, keep_media, retranscribe=(vid in retry_set)))
+                else:
+                    outcome = do_ingest(f"https://www.douyin.com/video/{vid}",
+                                        vault, False, False, browser=browser, keep_media=keep_media,
+                                        open_result=False)
+                    collected.append({"outcome": outcome})
+            except SystemExit as exc:
+                failed.append(vid)
+                log(f"  ! 跳过：{exc}")
+            except Exception as exc:
+                failed.append(vid)
+                log(f"  ! 失败：{type(exc).__name__}: {exc}")
+            time.sleep(random.uniform(1.0, 2.5))
+
+    if mode == "collection" and collected:
+        _write_collection(record, collected, vault, stopped)
+    if mode == "collection":
+        succeeded = sum(1 for c in collected if c.get("meta"))
+    else:
+        succeeded = sum(1 for c in collected if "outcome" in c and not c["outcome"].get("skipped"))
+    if mode == "single" and collected:
+        last_note = next(
+            (str(c["outcome"].get("note")) for c in reversed(collected)
+             if isinstance(c.get("outcome"), dict) and str(c["outcome"].get("note") or "").strip()),
+            "",
+        )
+        if last_note:
+            open_note(Path(last_note))
+    summary = {
+        "token": token,
+        "mode": mode,
+        "picked": len(chosen),
+        "succeeded": succeeded,
+        "reused": sum(1 for c in collected if c.get("reused")),
+        "failed": failed,
+        "stopped": stopped,
+        "notes": [c.get("outcome", {}).get("note") or c.get("note") or "" for c in collected],
+        "collection": _last_collection_note if (mode == "collection" and collected) else None,
+    }
+    print("RESULT " + json.dumps(summary, ensure_ascii=False), flush=True)
+
+
+# ------------------------------------------------------------- collection
+COLLECTION_INDEX_NAME = ".collections.json"
+_last_collection_note = ""
+
+
+def _load_collections(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text("utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def _read_transcript_from_note(path: Path) -> tuple[list[dict], str]:
+    """从已有单条笔记的「语音转写」小节里读回转写（供合辑复用）。"""
+    try:
+        text = path.read_text("utf-8")
+    except OSError:
+        return [], "笔记读取失败"
+    lines: list[dict] = []
+    error = ""
+    in_section = False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            in_section = line.strip() == "## 语音转写"
+            continue
+        if not in_section:
+            continue
+        m = re.match(r"^- `(\d{2,}:\d{2})`\s+(.*)$", line)
+        if m:
+            minutes, seconds = m.group(1).split(":")
+            restored = m.group(2).replace("\\[", "[").replace("\\]", "]").replace("\\%", "%").replace("\\#", "#")
+            lines.append({"start": int(minutes) * 60 + int(seconds), "text": restored})
+        elif line.startswith("> 转写失败："):
+            error = line[len("> 转写失败："):].strip()
+    return lines, error
+
+
+def _collect_one_for_collection(browser: Browser, vid: str, vault: Path, keep_media: bool,
+                                retranscribe: bool = False) -> dict:
+    """合辑模式收集单个视频：默认复用已有单条笔记的转写；retranscribe=True 时重新抓取转写。
+
+    返回 {meta, note, reused, transcript, transcript_error, cover}；抓取失败向上抛异常。
+    """
+    detail = fetch_detail(browser, vid)
+    meta = collect_meta(detail, vid)
+    existing = existing_note(vault, vid)
+    if existing is not None and not retranscribe:
+        segments, error = _read_transcript_from_note(existing)
+        log(f"  复用已有笔记的转写：{existing}")
+        return {"meta": meta, "note": str(existing), "reused": True,
+                "transcript": segments, "transcript_error": error, "cover": None}
+    cover = save_cover(browser, meta)
+    play = best_play_url(detail)
+    cookie = browser.cookie_header_for(play) if play else ""
+    media = None
+    transcript: list[dict] = []
+    transcript_error = ""
+    if play:
+        try:
+            log("→ 下载视频")
+            media = download_media(play, WORK / vid / f"{vid}.mp4", cookie)
+        except Exception as exc:
+            log(f"  ! 下载失败：{type(exc).__name__}: {exc}")
+    else:
+        log("  ! 没有拿到播放地址")
+    if media:
+        try:
+            log("→ 解码音轨并离线转写")
+            audio = decode_audio(media)
+            transcript = transcribe(audio)
+            log(f"  转写完成：{len(transcript)} 段")
+        except SystemExit as exc:
+            transcript_error = str(exc)
+            log(f"  ! 转写跳过：{transcript_error}")
+        except Exception as exc:
+            transcript_error = f"{type(exc).__name__}: {exc}"
+            log(f"  ! 转写失败：{transcript_error}")
+    if media is not None and not keep_media:
+        try:
+            media.unlink()
+            media.parent.rmdir()
+        except OSError:
+            pass
+    return {"meta": meta, "note": str(existing) if existing else "", "reused": False,
+            "transcript": transcript, "transcript_error": transcript_error, "cover": cover}
+
+
+def _write_collection(record: dict, collected: list[dict], vault: Path, stopped: bool) -> None:
+    """把 collected 里的视频汇总写入一篇合辑笔记，并登记 .collections.json。"""
+    global _last_collection_note
+    note_dir = vault / NOTE_SUBDIR
+    attach_dir = vault / ATTACH_SUBDIR
+    note_dir.mkdir(parents=True, exist_ok=True)
+    index_path = note_dir / COLLECTION_INDEX_NAME
+
+    with FileLock(note_dir / ".index.lock"):
+        collections = _load_collections(index_path)
+        key = str(record.get("token") or datetime.now().strftime("%Y%m%d-%H%M%S"))
+        note_path = None
+        existing = collections.get(key)
+        if existing is not None:
+            candidate = _index_to_path(str(existing.get("note") or ""), vault)
+            if candidate.exists():
+                note_path = candidate
+                try:
+                    shutil.copy2(note_path, note_path.with_name(note_path.name + ".bak"))
+                except OSError:
+                    pass
+        if note_path is None:
+            stem = sanitize("抖音合辑 " + key, 90)
+            note_path = note_dir / f"{stem}.md"
+
+        source_label = str(record.get("source") or "")
+        keywords = [str(k) for k in (record.get("keywords") or [])]
+        uploader_names = sorted({
+            str((c.get("meta") or {}).get("uploader") or "")
+            for c in collected
+            if (c.get("meta") or {}).get("uploader")
+        })
+        lines = [
+            "---",
+            f'title: {yaml_q("抖音合辑 " + key)}',
+            "platform: 抖音",
+            "type: collection",
+            f"collection_id: {yaml_q(key)}",
+            f"source: {yaml_q(source_label)}",
+            f"keywords: {json.dumps(keywords, ensure_ascii=False)}",
+            f"creators: {json.dumps(uploader_names, ensure_ascii=False)}",
+            f"captured: {yaml_q(datetime.now().strftime('%Y-%m-%d %H:%M'))}",
+            "tags:",
+            "  - 抖音",
+            "  - 合辑",
+            "---",
+            "",
+            f"# 抖音合辑 {key}",
+            "",
+            f"> 来源：{md_escape(source_label or '未知')}　·　关键词：{md_escape('、'.join(keywords) or '无')}　·　共 {len(collected)} 条"
+            + ("　·　（本次因时间限制提前停止）" if stopped else ""),
+            "",
+            "## 目录",
+            "",
+        ]
+        for order, entry in enumerate(collected, 1):
+            meta = entry.get("meta") or {}
+            title = single_line(meta.get("title") or "") or "视频"
+            lines.append(
+                f"{order}. [[#{title}]]　`{fmt_ts(int(meta.get('duration') or 0))}`　{md_escape(str(meta.get('uploader') or ''))}"
+            )
+        lines.append("")
+        for order, entry in enumerate(collected, 1):
+            meta = entry.get("meta") or {}
+            vid = str(meta.get("id") or "")
+            title = single_line(meta.get("title") or "") or vid or "视频"
+            webpage = str(meta.get("webpage_url") or (f"https://www.douyin.com/video/{vid}" if vid else ""))
+            lines.append(f"## {title}")
+            lines.append("")
+            lines.append(
+                f"> 作者：@{single_line(meta.get('uploader') or '')}　·　时长 {fmt_ts(int(meta.get('duration') or 0))}　·　"
+                f"点赞 {int(meta.get('like_count') or 0)}"
+                + (f"　·　[原视频]({webpage})" if webpage else "")
+            )
+            lines.append("")
+            if entry.get("note"):
+                lines.append(f"单条笔记：[[{Path(str(entry['note'])).stem}]]")
+                lines.append("")
+            cover = entry.get("cover")
+            if cover is not None and Path(cover).exists():
+                attach_dir.mkdir(parents=True, exist_ok=True)
+                target = attach_dir / f"douyin-{vid}{Path(cover).suffix or '.jpg'}"
+                try:
+                    shutil.copy2(cover, target)
+                    lines.append(f"![[{target.relative_to(vault).as_posix()}]]")
+                    lines.append("")
+                except OSError:
+                    pass
+            description = md_escape(meta.get("description") or "")
+            if description and description != title:
+                lines += ["**视频文案**", "", description, ""]
+            lines += ["**语音转写**", ""]
+            transcript = entry.get("transcript") or []
+            if transcript:
+                for seg in transcript:
+                    lines.append(f"- `{fmt_ts(seg['start'])}` {md_escape(seg['text'])}")
+            elif entry.get("transcript_error"):
+                lines.append(f"> 转写失败：{md_escape(str(entry['transcript_error']))}")
+            else:
+                lines.append("_（该视频没有可转写的人声，或转写失败）_")
+            lines += ["", "**要点整理**", "", "- [ ] 待整理", ""]
+        lines += ["---", ""]
+        atomic_write_text(note_path, "\n".join(lines))
+        collections[key] = {
+            "note": _rel_to_vault(note_path, vault),
+            "source": source_label,
+            "keywords": keywords,
+            "updated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "videos": [str((c.get("meta") or {}).get("id") or "") for c in collected],
+        }
+        atomic_write_text(index_path, json.dumps(collections, ensure_ascii=False, indent=2) + "\n")
+    _last_collection_note = str(note_path)
+    log(f"✔ 已写入合辑笔记：{note_path}")
+    open_note(note_path)
+
+
 # -------------------------------------------------------------------- flow
 def fetch_detail(browser: Browser, vid: str) -> dict:
+    detail = browser.video_detail(vid)
+    if not detail:
+        raise SystemExit(
+            "抓不到视频数据。可能是：视频已删除/仅App可见，或需要重新登录。\n"
+            "试试先运行：python douyin_kb.py login"
+        )
+    return detail
     detail = browser.video_detail(vid)
     if not detail:
         raise SystemExit(
@@ -845,7 +1356,8 @@ def save_cover(browser: Browser, meta: dict) -> Path | None:
 
 
 def do_ingest(target: str, vault: Path, force: bool, no_transcribe: bool,
-              browser: "Browser | None" = None, keep_media: bool = False) -> dict:
+              browser: "Browser | None" = None, keep_media: bool = False,
+              open_result: bool = True) -> dict:
     url = pick_url(target)
     log(f"→ 解析链接：{url}")
     vid = resolve_short(url)
@@ -857,6 +1369,8 @@ def do_ingest(target: str, vault: Path, force: bool, no_transcribe: bool,
         hit = existing_note(vault, vid)
         if hit is not None:
             log(f"  已存在笔记，跳过（未下载）：{hit}")
+            if open_result:
+                open_note(hit)
             result = {
                 "note": str(hit), "video_id": vid, "skipped": True,
                 "title": "", "author": "", "duration": 0, "segments": 0,
@@ -908,6 +1422,8 @@ def do_ingest(target: str, vault: Path, force: bool, no_transcribe: bool,
     # 转写失败也写笔记：元数据与文案先落库，正文标注失败原因。
     note, wrote = write_note(meta, transcript, vault, cover, force, transcript_error)
     log(f"✔ 已写入笔记：{note}" if wrote else f"✔ 笔记未变（已存在）：{note}")
+    if open_result:
+        open_note(note)
 
     if media is not None and not keep_media:
         try:
@@ -959,7 +1475,8 @@ def do_batch(home: str, vault: Path, limit: int, force: bool, no_transcribe: boo
             log(f"[{i}/{len(ids)}] {vid}")
             try:
                 results.append(do_ingest(f"https://www.douyin.com/video/{vid}", vault, force,
-                                         no_transcribe, browser=browser, keep_media=keep_media))
+                                         no_transcribe, browser=browser, keep_media=keep_media,
+                                         open_result=False))
             except SystemExit as exc:
                 failed.append(vid)
                 log(f"  ! 跳过：{exc}")
@@ -1067,6 +1584,13 @@ def _dispatch(args) -> None:
         do_batch(args.home, Path(args.vault), args.limit, args.force, args.no_transcribe,
                  keep_media=args.keep_media, deadline=args.deadline)
         return
+    if args.cmd == "search":
+        do_search(args.target, args.keywords, args.limit, parse_retry_ids(args.already))
+        return
+    if args.cmd == "collect":
+        do_collect(args.token, args.picks, Path(args.vault), args.keep_media,
+                   args.deadline, mode=args.mode, retry_ids=parse_retry_ids(args.retry_ids))
+        return
     if args.cmd == "transcribe":
         audio = decode_audio(Path(args.file))
         for seg in transcribe(audio):
@@ -1101,6 +1625,21 @@ def main() -> None:
     b.add_argument("--limit", type=int, default=20)
     b.add_argument("--deadline", type=float, default=None, help="本次调用的时间预算（秒）")
     add_common_flags(b, media=True)
+
+    s = sub.add_parser("search")
+    s.add_argument("target", help="博主主页链接（或单条视频链接，自动转到作者主页）")
+    s.add_argument("keywords", nargs="*", help="关键词，命中文案/标题/标签即入选；留空=全部作品")
+    s.add_argument("--limit", type=int, default=40, help="最多拉取多少条作品（1-200）")
+    s.add_argument("--already", default="", help="逗号分隔的已知视频 ID，在候选里排除")
+
+    c = sub.add_parser("collect")
+    c.add_argument("token", help="search 输出的候选清单编号")
+    c.add_argument("--picks", required=True, help="要收录的编号，如 1,3,5-8")
+    c.add_argument("--mode", choices=["single", "collection"], default="single",
+                   help="single=逐条单笔记；collection=汇总为一篇合辑")
+    c.add_argument("--retry-ids", default="", help="合辑模式下需要重新抓取转写的视频 ID")
+    c.add_argument("--deadline", type=float, default=None, help="本次调用的时间预算（秒）")
+    add_common_flags(c, media=True)
 
     sub.add_parser("transcribe").add_argument("file")
     sub.add_parser("login")
