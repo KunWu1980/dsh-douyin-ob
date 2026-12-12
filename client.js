@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@local/douyin-ob',
+  id: '@local/dsh-douyin-ob',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
