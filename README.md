@@ -185,6 +185,7 @@ douyin-kb-plugin/
 
 ## 更新日志
 
+- **1.5.5**（2026-12-25）— 面板按 DSH 插件设计基线整改：公开主题 token、状态色不占正文、辅助文字 12px 地板；写操作/破坏动作确认对话框支持焦点圈定与归还、Esc；状态栏 `role=status/alert`、`aria-busy`；请求可超时/取消并按序号忽略旧响应；双 tab 补齐 tablist/方向键语义；长文本与窄窗换行。新增 15 项离线静态守卫（`npm test`）。
 - **1.5.4**（2026-12-12）— 插件包名改为 `dsh-douyin-ob`（原 `@local/douyin-ob`，去掉 `@local/` 前缀），插件雷达「我的插件」按标准名显示；数据目录与工具名不变。
 - **1.5.3**（2026-12-10）— 新增**完成后自动打开笔记**：单条抓取、合辑收录、single 模式逐条收录结束后，通过 `obsidian://open?path=…` 在 Obsidian 中打开对应笔记（Obsidian 未运行时自动拉起应用）；批量 batch 模式保持静默不弹窗。可用 `config.json` 的 `"openNote": false` 或环境变量 `DOUYIN_KB_NO_OPEN=1` 关闭。「已存在笔记」跳过时也会打开对应笔记方便查看。
 - **1.5.2**（2026-12-10）— 修复 `do_search` 成功分支 `json.dumps(…, flush=True)` 参数错位导致**每次搜索命中即崩溃**、collect 拿不到 token 的缺陷（来自「珠海航展」实测排障）。`search` 支持主页分享短链（`v.douyin.com/…` 自动跟随跳转提取 `sec_uid`，无需先手动解析）；视频分享链接会给出明确提示。关键词匹配加入**变体扩展**（"2026年珠海航展"自动匹配"珠海航展"，命中标注 `原词(变体)`），减少措辞差一点就 0 命中的挫败。首次运行前请为所用 Python 补装 `requirements.txt` 依赖（playwright / av / sherpa-onnx）。
